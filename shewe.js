@@ -30,7 +30,8 @@ const { NewMessage } = require('telegram/events');
 const env = (k, d = '') => String(process.env[k] ?? d).trim();
 const num = (k, d) => { const n = Number(env(k, String(d))); return Number.isFinite(n) ? n : d; };
 const FAST = env('SHEWE_FAST') === '1'; // только для тестов: без пауз
-const sleep = (ms) => new Promise((r) => setTimeout(r, FAST ? 0 : ms));
+const sleepLog = []; // только для тестов: какие паузы запрашивались
+const sleep = (ms) => { if (FAST) sleepLog.push(ms); return new Promise((r) => setTimeout(r, FAST ? 0 : ms)); };
 
 const CFG = {
     apiId: num('TG_API_ID', 0),
@@ -46,6 +47,7 @@ const CFG = {
     dailyLimit: num('DAILY_LIMIT', 1000),         // всего вопросов в день от всех вместе
     userDailyLimit: num('USER_DAILY_LIMIT', 40),  // защита от одного флудера
     greetingMs: num('GREETING_HOURS', 6) * 3600 * 1000,
+    chatGapMs: num('CHAT_GAP_SEC', 6) * 1000,    // пауза между её сообщениями в чат казино (там медленный режим: пять секунд)
     balanceRefreshMs: num('BALANCE_REFRESH_MIN', 30) * 60 * 1000,
     sweepFreshMs: 30 * 1000,                      // баланс моложе этого срока перед переводом не перезапрашивается
     nkTemplate: env('NK_TEMPLATE', 'нк {sum}'),   // как выглядит команда перевода; {sum} — сумма
@@ -754,7 +756,7 @@ function trySweep(reason) {
         if (!b.value || !(b.num > 0) || b.seq <= b.sweptSeq) return false;
         const cmd = CFG.nkTemplate.replace('{sum}', b.value.replace(/\$$/, ''));
         try {
-            await ctx.client.sendMessage(ctx.casinoPeer, { message: cmd, replyTo: adm.id });
+            await chatSend(() => ctx.client.sendMessage(ctx.casinoPeer, { message: cmd, replyTo: adm.id }));
         } catch (e) {
             console.error(`sweep (${reason}) send error:`, e.message);
             return false;
@@ -838,12 +840,44 @@ async function dmAnswer({ message, text, userId }) {
     return out.slice(0, 4000);
 }
 
-async function safeReply(message, text) {
+// ---------- отправка в чат казино с паузой (в чате медленный режим) ----------
+// Все сообщения аккаунта в чат казино идут через одну очередь с паузой CHAT_GAP_SEC (по умолчанию шесть секунд).
+// Если Telegram всё же ответил «подожди N секунд», ждём N+1 и повторяем.
+let chatGate = Promise.resolve();
+let lastChatSendAt = 0;
+function waitSeconds(e) {
+    if (e && Number.isFinite(e.seconds) && e.seconds > 0) return e.seconds;
+    const m = String(e && e.message || '').match(/wait of (\d+) seconds/i);
+    return m ? Number(m[1]) : 0;
+}
+function chatSend(fn) {
+    const run = chatGate.then(async () => {
+        const wait = lastChatSendAt + CFG.chatGapMs - Date.now();
+        if (wait > 0) await sleep(wait);
+        for (let attempt = 0; ; attempt++) {
+            try {
+                const r = await fn();
+                lastChatSendAt = Date.now();
+                return r;
+            } catch (e) {
+                const secs = waitSeconds(e);
+                if (secs && attempt < 2) { await sleep(Math.min(secs, 60) * 1000 + 1000); continue; }
+                lastChatSendAt = Date.now();
+                throw e;
+            }
+        }
+    });
+    chatGate = run.catch(() => {});
+    return run;
+}
+
+async function safeReply(message, text, inCasino = false) {
+    const go = (fn) => (inCasino ? chatSend(fn) : fn());
     try {
-        await message.reply({ message: text });
+        await go(() => message.reply({ message: text }));
     } catch (e) {
         console.error('reply error:', e.message);
-        try { await ctx.client.sendMessage(await message.getInputChat(), { message: text, replyTo: message.id }); }
+        try { await go(async () => ctx.client.sendMessage(await message.getInputChat(), { message: text, replyTo: message.id })); }
         catch (e2) { console.error('fallback send error:', e2.message); }
     }
 }
@@ -880,7 +914,7 @@ async function handleToggle({ message, on, inCasino }) {
     state.ludoman = on;
     saveState();
     const text = on ? LUDOMAN_ON_TEXT : (changed ? SHEWE_BACK_TEXT : SHEWE_ALREADY_TEXT);
-    await safeReply(message, text);
+    await safeReply(message, text, inCasino);
     if (inCasino) bufferSelf(text);
 }
 
@@ -898,16 +932,15 @@ async function handleQuestion({ message, sender, text, inCasino, isAdmin }) {
         const m = mode();
         if (Date.now() - lastProofAt < PROOF_COOLDOWN_MS || !ctx.casinoPeer) {
             const again = pickLine(PROOF_AGAIN_LINES[m], `proofa-${m}`);
-            await safeReply(message, again);
+            await safeReply(message, again, true);
             bufferSelf(again);
             return;
         }
         lastProofAt = Date.now();
         const line = pickLine(PROOF_LINES[m], `proof-${m}`);
-        await safeReply(message, line);
+        await safeReply(message, line, true);
         bufferSelf(line);
-        await sleep(1000 + Math.random() * 1000);
-        try { await ctx.client.sendMessage(ctx.casinoPeer, { message: PROOF_COMMAND }); }
+        try { await chatSend(() => ctx.client.sendMessage(ctx.casinoPeer, { message: PROOF_COMMAND })); }
         catch (e) { console.error('proof send error:', e.message); lastProofAt = 0; }
         return;
     }
@@ -919,7 +952,7 @@ async function handleQuestion({ message, sender, text, inCasino, isAdmin }) {
         const reply = bal
             ? pickLine(BALANCE_LINES[m], `bal-${m}`).replace('{bal}', bal)
             : pickLine(BALANCE_UNKNOWN_LINES[m], `balu-${m}`);
-        await safeReply(message, reply);
+        await safeReply(message, reply, true);
         bufferSelf(reply);
         if (bal) lastBalanceShownAt = Date.now();
         await trySweep('balance-request');
@@ -927,9 +960,9 @@ async function handleQuestion({ message, sender, text, inCasino, isAdmin }) {
     }
 
     const quota = takeQuota(userId);
-    if (quota === 'global') { await safeReply(message, LIMIT_TEXT); return; }
+    if (quota === 'global') { await safeReply(message, LIMIT_TEXT, inCasino); return; }
     if (quota === 'user') {
-        if (!state.notified[userId]) { state.notified[userId] = true; saveState(); await safeReply(message, USER_LIMIT_TEXT); }
+        if (!state.notified[userId]) { state.notified[userId] = true; saveState(); await safeReply(message, USER_LIMIT_TEXT, inCasino); }
         return;
     }
 
@@ -954,7 +987,7 @@ async function handleQuestion({ message, sender, text, inCasino, isAdmin }) {
             reply = OVERLOAD_TEXT;
         }
     }
-    await safeReply(message, reply);
+    await safeReply(message, reply, inCasino);
     if (inCasino) bufferSelf(reply);
     if (balanceAsked) { lastBalanceShownAt = Date.now(); await trySweep('balance-request'); }
 }
@@ -1004,7 +1037,9 @@ async function routeMessage(message) {
     }
 }
 
+let lastEventAt = 0;
 async function onMessage(event) {
+    lastEventAt = Date.now();
     try { await routeMessage(event.message); }
     catch (e) { console.error('onMessage error:', e && e.message || e); }
 }
@@ -1015,7 +1050,7 @@ async function sendGreeting() {
     const idx = nextGreetingIndex(state, GREETINGS.length);
     const text = sanitizeCasinoReply(GREETINGS[idx], null, { scrub: true }).text;
     try {
-        await ctx.client.sendMessage(ctx.casinoPeer, { message: text });
+        await chatSend(() => ctx.client.sendMessage(ctx.casinoPeer, { message: text }));
         state.lastGreetingAt = Date.now();
         saveState();
         return true;
@@ -1086,12 +1121,42 @@ async function main() {
     client.addEventHandler(onMessage, new NewMessage({}));
     scheduleGreeting();
     startBalanceLoop();
+    startKeepAlive(client);
     console.log(`✅ Шиви запущена от аккаунта ${ctx.meId}. Чат: ${CFG.casinoChatId}, режим: ${mode()}, лимит: ${CFG.dailyLimit}/день, владельцы: ${[...CFG.owners].join(',')}.`);
 
     const bye = () => { clearTimeout(saveTimer); writeStateNow(); process.exit(0); };
     process.on('SIGINT', bye);
     process.on('SIGTERM', bye);
     process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.message || e));
+    process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.message || e));
+}
+
+// ---------- живучесть: проверка связи, самопинг для Render, пульс в логах ----------
+async function connectionAlive(client, ms = 25000) {
+    let timer;
+    try {
+        await Promise.race([client.getMe(), new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('timeout')), ms); })]);
+        return true;
+    } catch (e) { console.error('watchdog:', e && e.message || e); return false; }
+    finally { clearTimeout(timer); }
+}
+
+function startKeepAlive(client) {
+    let fails = 0;
+    setInterval(async () => {
+        if (await connectionAlive(client)) { fails = 0; return; }
+        fails += 1;
+        try { await client.connect(); } catch (e) { console.error('reconnect error:', e && e.message || e); }
+        if (fails >= 3) { console.error('watchdog: связи с Telegram нет, перезапуск процесса'); process.exit(1); }
+    }, 60 * 1000);
+    // Render: веб-сервис без входящих запросов засыпает. RENDER_EXTERNAL_URL Render задаёт сам, SELF_URL можно задать вручную.
+    const url = env('SELF_URL') || env('RENDER_EXTERNAL_URL');
+    if (url) setInterval(() => { fetch(url).catch((e) => console.error('self-ping error:', e.message)); }, 4 * 60 * 1000);
+    const started = Date.now();
+    setInterval(() => {
+        const idle = lastEventAt ? `${Math.round((Date.now() - lastEventAt) / 60000)} мин назад` : 'ещё не было';
+        console.log(`💓 жива: работаю ${Math.round((Date.now() - started) / 60000)} мин, последнее сообщение: ${idle}`);
+    }, 5 * 60 * 1000);
 }
 
 // ============================================================
@@ -1123,7 +1188,7 @@ module.exports = {
     __test: {
         CFG, ctx, onMessage, routeMessage, sendGreeting, trySweep, fetchBalance, parseModeToggle,
         getState: () => state, setState: (s) => { state = s; }, defaultState,
-        chatBuffer, dmHistory, resetProof: () => { lastBalanceShownAt = 0; lastProofAt = 0; },
+        chatBuffer, dmHistory, sleepLog, chatSend, connectionAlive, resetProof: () => { lastBalanceShownAt = 0; lastProofAt = 0; },
         F: {
             intToWords, replaceDigitsWithWords, toAsciiDigits, normalizeSegment, hasBlocked, hasLeak, hasCommandLine, scrubBlocked, maskInput,
             filterSegment, sanitizeCasinoReply, echoesUser, BALANCE_MARK, GREETINGS, nextGreetingIndex, parseBalance,
