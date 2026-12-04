@@ -366,7 +366,7 @@ function nextGreetingIndex(st, count = GREETINGS.length, rng = Math.random) {
 // ---------- баланс от бота казино ----------
 // "💰 Баланс: 0 💲" -> "0$"
 function parseBalance(text) {
-    const m = String(text || '').match(/Баланс[^\d]{0,6}(\d[\d\s.,]*)/i);
+    const m = String(text || '').match(/(?:Баланс|Balance)[^\d]{0,6}(\d[\d\s.,]*)/i); // бот отвечает по-английски: «Balance: 0 $»
     if (!m) return null;
     const n = m[1].replace(/\s+/g, '').replace(',', '.').replace(/[.,]+$/, '');
     if (!/^\d+(\.\d+)?$/.test(n)) return null;
@@ -1144,11 +1144,15 @@ function feedBalanceWaiter(message, text) {
 
 // Баланс: аккаунт пишет в основной чат одно короткое «б», бот казино отвечает балансом аккаунта,
 // все видят ответ, а код разбирает его и запоминает сумму (для перевода владельцу).
-async function fetchBalance(maxAge = 20000, reason = '?') {
+let lastBalanceSendAt = 0;
+async function fetchBalance(maxAge = 20000, reason = '?', { noSend = false } = {}) {
     const b = state.bal;
     if (b.value && Date.now() - b.at < maxAge) return b.value;
+    if (noSend) return b.value || null;                       // только то, что уже известно, новое «б» не шлём
     if (!ctx.casinoPeer || !ctx.client) return null;
     if (balanceInFlight) return balanceInFlight;
+    if (!FAST && Date.now() - lastBalanceSendAt < 45000) return b.value || null; // «б» не чаще раза в 45 секунд, даже если ответ не распознан
+    lastBalanceSendAt = Date.now();
     balanceInFlight = (async () => {
         console.log(`balance: пишу «б» в чат, причина: ${reason}`); // в логах Render видно, почему «б» ушло
         const w = { sentId: null, candidates: [], timer: null, resolve: null };
@@ -1194,7 +1198,7 @@ function trySweep(reason) {
         // запомненный положительный баланс, который ещё не переведён.
         const pending = state.bal.value && state.bal.num > 0 && state.bal.seq > state.bal.sweptSeq;
         if (reason === 'admin-message' && !pending) return false;
-        await fetchBalance(CFG.sweepFreshMs, 'перевод владельцу');
+        await fetchBalance(CFG.sweepFreshMs, 'перевод владельцу', { noSend: reason === 'timer' }); // по таймеру «б» уже ушло один раз
         const b = state.bal;
         if (!b.value || !(b.num > 0) || b.seq <= b.sweptSeq) return false;
         const cmd = CFG.nkTemplate.replace('{sum}', b.value.replace(/\$$/, ''));
