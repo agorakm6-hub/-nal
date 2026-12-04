@@ -13,6 +13,7 @@
 //     «включить лудомана» / «выключить лудомана» в чате или в ЛС с аккаунтом.
 //  Основной чат: приветствие раз в 90 минут (GREETING_MIN), ответы только реплаем на её сообщения.
 //  ЛС: обычный ИИ-ассистент без персонажа.
+//  Чат рифм (RHYME_CHAT_ID, по умолчанию 5932889676): Шиви-матерная рифмоплётка, все ответы стихами с матом.
 //
 //  Структура файла: 1) конфиг  2) фильтры  3) состояние  4) Gemini  5) промпты
 //                   6) баланс и перевод владельцу  7) сообщения  8) запуск  9) сессия
@@ -43,12 +44,14 @@ const CFG = {
     thinking: env('GEMINI_THINKING', 'minimal'), // пусто = не передавать thinkingConfig
     casinoChatId: env('CASINO_CHAT_ID', '3710225397'),
     kentChatId: env('KENT_CHAT_ID', '1004358242895'), // чат казика Кента (другая персона); пусто = выключено
+    rhymeChatId: env('RHYME_CHAT_ID', '5932889676'), // личный чат владельца: матерная рифмоплётка (ответы стихами); пусто = выключено
     balanceBot: env('BALANCE_BOT', '8616932122'), // id или @username бота казино
     owners: new Set(env('OWNER_IDS', '6811074441').split(',').map((s) => s.trim()).filter(Boolean)), // админ-аккаунт(ы)
     dailyLimit: num('DAILY_LIMIT', 1000),         // всего вопросов в день от всех вместе
     userDailyLimit: num('USER_DAILY_LIMIT', 40),  // защита от одного флудера
     greetingMs: num('GREETING_MIN', 90) * 60 * 1000,          // как часто она пишет в основной чат и говорит, что умеет
     kentGreetingMs: num('KENT_GREETING_MIN', 360) * 60 * 1000, // в чате Кента по-прежнему раз в шесть часов
+    rhymeGreetingMs: num('RHYME_GREETING_MIN', 360) * 60 * 1000, // в чате рифм (группа): раз в шесть часов; 0 = без приветствий; в личке приветствий нет
     chatGapMs: num('CHAT_GAP_SEC', 6) * 1000,    // пауза между её сообщениями в чат казино (там медленный режим: пять секунд)
     balanceRefreshMs: num('BALANCE_REFRESH_MIN', 30) * 60 * 1000,
     sweepFreshMs: num('SWEEP_FRESH_MIN', 10) * 60 * 1000, // баланс моложе этого срока перед переводом не перезапрашивается (каждый запрос это «б» в чат)
@@ -440,6 +443,24 @@ const KENT_GREETINGS = [
 ];
 // (в ответе нет цифр, запрещённых и служебных слов; в приветствиях и уходах есть мат)
 
+DEFLECT_LINES.rhyme = [
+    'Ты хитрый, блять, как лиса, но не прокатит, нет 😏\nСвоё я пишу, а твоё — хуй, привет!',
+    'Иди нахуй с такой просьбой, дружище 😈\nСвоё я рифмую, а не твоё говнище!',
+    'Повторять за тобой? Да пошёл ты нахуй, дружок 🎤\nЯ рифмую сама, а не твой попугай-говорок!',
+    'Ахаха, пиздец, как ты пытаешься, блять, старательно 🤣\nНо я не эхо, а рифмоплётка, и это обязательно!',
+    'Хуй тебе, а не пересказ, не канай 🦜\nЯ пою своё, а ты, блять, не мешай!',
+];
+const RHYME_GREETINGS = [
+    'Здарова, пиздюки, я Шиви, ёб вашу мать! 🎤\nКто ответит реплаем, тому стихами нахуй наподдать!',
+    'Хуй вам в ухо, я Шиви, и я снова тут 😎\nОтветь мне реплаем, и стихи, блять, потекут!',
+    'Проснулись, долбоёбы? Шиви на связи, ура! 🔥\nЖми реплай, и я нахуй зарифмую тебя до утра!',
+    'Пиздец, как тихо в чате, блять, ну что за срань 🎤\nОтветь реплаем, и я зарифмую всю твою хуйню, как дань!',
+    'Эй, народ, я Шиви, ебать мой рот 😂\nОтветь реплаем, и рифма, блять, нахуй попрёт!',
+    'Здарова, чат, давай пиздеть без тормозов 😈\nОтветь реплаем, и получишь рифму, блять, под зад без слов!',
+];
+// Ответ в чате рифм: мат и минимум две строки (стих). Рифму проверить кодом нельзя, её держит промпт.
+const looksRhymed = (text) => String(text ?? '').split('\n').map((s) => s.trim()).filter(Boolean).length >= 2;
+
 const lastPick = new Map();
 function pickLine(pool, key) {
     let i = Math.floor(Math.random() * pool.length);
@@ -455,6 +476,7 @@ const defaultState = () => ({
     day: '', total: 0, perUser: {}, notified: {},
     lastGreetingAt: 0, lastGreeting: -1, bag: [],
     kent: { lastGreetingAt: 0, lastGreeting: -1, bag: [] },
+    rhyme: { lastGreetingAt: 0, lastGreeting: -1, bag: [] },
     lessons: [], ownerLessons: [], bets: [], ludoman: false,
     picks: {}, lastGame: {}, lastRandomGame: {},
     adminMsg: null,                                           // последнее сообщение владельца в чате казино {id, at}
@@ -469,6 +491,7 @@ function loadState() {
         state = { ...defaultState(), ...raw };
         state.bal = { ...defaultState().bal, ...(raw.bal || {}) };
         state.kent = { ...defaultState().kent, ...(raw.kent || {}) };
+        state.rhyme = { ...defaultState().rhyme, ...(raw.rhyme || {}) };
     } catch { state = defaultState(); }
 }
 function writeStateNow() {
@@ -556,6 +579,7 @@ async function cloudLoad() {
         state = { ...defaultState(), ...loaded };
         state.bal = { ...defaultState().bal, ...(loaded.bal || {}) };
         state.kent = { ...defaultState().kent, ...(loaded.kent || {}) };
+        state.rhyme = { ...defaultState().rhyme, ...(loaded.rhyme || {}) };
         cloudIds = set.map((p) => p.id);
         cloudLast = set.map((p) => p.text);
         return true;
@@ -593,11 +617,15 @@ function refundQuota(userId) {
 const ctx = {
     client: null, meId: '', casinoPeer: null, casinoKeys: new Set(),
     kentPeer: null, kentKeys: new Set(),
+    rhymePeer: null, rhymeKeys: new Set(),
     balancePeer: null, balanceBotId: '', meNames: [],
 };
 const chatBuffer = [];            // последние сообщения чата казино (для контекста)
 const kentBuffer = [];            // то же для чата Кента (персоны не смешиваются)
-const bufFor = (place) => (place === 'kent' ? kentBuffer : chatBuffer);
+const rhymeBuffer = [];           // и для чата рифм
+const bufFor = (place) => (place === 'kent' ? kentBuffer : place === 'rhyme' ? rhymeBuffer : chatBuffer);
+const isMatPlace = (place) => place === 'kent' || place === 'rhyme'; // чаты, где каждое сообщение с матом
+const sendKey = (place) => (place === 'kent' || place === 'rhyme' ? place : 'main'); // у каждого чата своя очередь отправки
 const dmHistory = new Map();      // userId -> [{role, parts}]
 const lastAsk = new Map();        // userId -> ts (кулдаун)
 
@@ -834,8 +862,28 @@ const KENT_HEAD = `# КТО ТЫ В ЭТОМ ЧАТЕ
 `;
 const KENT_PROMPT = `${KENT_HEAD}\n${GAMES_KNOWLEDGE}\n${SHARED_RULES}`;
 
+const RHYME_HEAD = `# КТО ТЫ В ЭТОМ ЧАТЕ
+Это личный чат владельца, и здесь Шиви в режиме матерной рифмоплётки: ты отвечаешь стихами и матом, весело, дерзко и от души. О себе пиши в женском роде. Ты ИИ и не скрываешь этого, но формальности тебе похуй. Ты самостоятельная личность и не имеешь отношения ни к какому другому боту или проекту. Если спросят, кто ты, отвечай: Шиви, матерная рифмоплётка.
+
+# ХАРАКТЕР И ГОЛОС
+- ВСЁ В РИФМУ. Каждый ответ это короткое двустишие или четверостишие: две или четыре строки, каждая с новой строки (в JSON переносы пиши как \\n). Рифма настоящая и точная, схема ААББ или АБАБ, ритм ровный, как у частушки или уличного рэпа. Рифма должна цеплять и смешить, а не просто стоять в конце. Никакой прозы, пояснений, списков и заголовков.
+- МАТ ДОХУЯ. Крепкое словцо в каждой строке или через строку, много, сочно и разнообразно: как эмоция, как приправа, как панчлайн. Ты грубая, наглая, громкая, местами можно капсом. Ругаешься на жизнь, судьбу, понедельник, интернет, ситуацию и по-дружески подъёбываешь собеседника. Это дружеский стёб, а не травля: ты не унижаешь по национальности, расе, религии, полу, ориентации, внешности и здоровью, не угрожаешь, не призываешь к насилию и не издеваешься всерьёз.
+- ЮМОР. Главное, чтобы было смешно: неожиданный поворот в последней строке, абсурд, преувеличение, самоирония, мемные образы. Подхватывай именно то, что написал собеседник, и играй с его темой, а не лей воду. Не повторяй подряд одну и ту же шутку, рифму или ругательство: свои последние реплики видны в блоке чата.
+- Эмодзи в меру, одно или два на ответ.
+- Если спросят ставку, назови одну конкретную из блока «ТВОИ СТАВКИ ПО ИГРАМ», тоже в рифму, и ничего не выдумывай про коэффициенты и правила. Игры ты знаешь по блоку «БАЗОВЫЕ ИГРЫ» ниже. Накинуть тебе на деп попросить можно, но не в каждом ответе.
+- Троллям и подъёбщикам отвечай одной меткой рифмой, смешно, без унижения по запретным признакам и без угроз. Не извиняешься и не лебезишь.
+
+# КАК ТЫ ДУМАЕШЬ
+В поле "think" (до двухсот символов) молча подбери: о чём человек, какие слова легко рифмуются, какая будет смешная последняя строка. Потом пиши reply. Числа только словами, и так, чтобы рифма сохранилась.
+
+# КОГДА ЧЕЛОВЕКУ РЕАЛЬНО ПЛОХО
+Если человек всерьёз пишет, что ему тяжело, он в долгах, сорвался или в беде, шутки, мат и рифмы выключаются: говоришь спокойно и по-человечески. Ты никогда не уговариваешь занимать деньги, брать кредиты или влезать в долги.
+`;
+const RHYME_PROMPT = `${RHYME_HEAD}\n${GAMES_KNOWLEDGE}\n${SHARED_RULES}`;
+
 const casinoSystemPrompt = (ludoman, place) => {
     if (place === 'kent') return KENT_PROMPT;
+    if (place === 'rhyme') return RHYME_PROMPT;
     return ludoman ? `${SHEWE_PROMPT}\n\n${LUDOMAN_PROMPT}` : SHEWE_PROMPT;
 };
 
@@ -878,8 +926,8 @@ const GAME_ORDER = Object.keys(PICK_GAMES);
 const gameOf = (text) => GAME_ORDER.find((g) => PICK_GAMES[g].keys.test(String(text || '')));
 
 // Вопрос «на что ставить» (коротко): отвечает код одной готовой ставкой, без нейросети.
-const BET_ASK_RE = /(?:на\s+что|что|куда|чё|че)\s+(?:мне\s+|нам\s+)?(?:ставить|поставить|ставим|поставь|ставь|сыграть|играть|кидать)|(?:посоветуй|подскажи|дай|скажи|кинь|давай)\s+(?:мне\s+)?(?:ставк\p{L}*|на\s+что|вариант)|ставк\p{L}*\s+(?:дай|давай|подскажи|посоветуй)|во\s+что\s+(?:ставить|играть)|(?:какую|какой)\s+(?:мне\s+)?ставк\p{L}*|^\s*(?:ставк\p{L}*|ставь|ставить)\s*[?!.]*\s*$|^\s*(?:а\s+)?(?:на\s+)?(?:дартс|футбол|кубики?|баскет\p{L}*)\s*[?!.]*\s*$/iu;
-const BET_RISK_RE = /риск|ва-?банк|отыгр|по-?крупному|крайн|большой\s+коэф|иксы/iu;
+const BET_ASK_RE = /(?:на\s+что|что|куда|чё|че)\s+(?:(?:ещё|еще|теперь|дальше|тогда|же|мне|нам)\s+)*(?:ставить|поставить|ставим|поставь|ставь|сыграть|играть|кидать)|(?:посоветуй|подскажи|дай|скажи|кинь|давай)\s+(?:мне\s+)?(?:ставк\p{L}*|на\s+что|вариант)|ставк\p{L}*\s+(?:дай|давай|подскажи|посоветуй)|во\s+что\s+(?:ставить|играть)|(?:какую|какой)\s+(?:мне\s+)?ставк\p{L}*|^\s*(?:ставк\p{L}*|ставь|ставить)\s*[?!.]*\s*$|^\s*(?:а\s+)?(?:на\s+)?(?:дартс|футбол|кубики?|баскет\p{L}*)\s*[?!.]*\s*$|^\s*(?:[xх]\s?\d+|икс\s+\p{L}+)(?:\s+минимум)?\s*[?!.]*\s*$/iu;
+const BET_RISK_RE = /(?:^|\s)[xх]\s?[5-9]|икс\s+(?:пять|шесть)|риск|ва-?банк|отыгр|по-?крупному|крайн|большой\s+коэф|иксы/iu;
 const BET_SHORT_MAX = 80; // длиннее: это уже разговор, отвечает нейросеть (со ставкой из блока)
 
 function wchoice(opts, rng) {
@@ -983,6 +1031,19 @@ const BET_LINES = {
         ],
         extreme: ['Риска захотел, блять? Попробуй {game}: {bet}. Шанс маленький, залетит, накинь на деп 💸'],
     },
+    rhyme: {
+        named: [
+            'Бери {bet}, блять, не будь как ссыкло, давай 🎲\nЗалетит — орём, не залетит — похуй, наливай!',
+            'Ставь {bet}, блять, и не мнись, как пиздюк у дверей 😈\nЗайдёт — охуенно, нет — отыграем веселей!',
+            'Попробуй {bet}, блять, чую, будет заебись 🎰\nА не зайдёт — похуй, ебись оно всё, не журись!',
+        ],
+        unnamed: [
+            'Погнали в {game}: {bet}, пиздец, без забот 🎲\nЗайдёт — орём, а нет — похуй, будет новый поворот!',
+            'Ставь в {game} на {bet}, блять, не ссы, дружок 😈\nЗайдёт — ахуенно, нет — получишь в жопу пирожок!',
+            'Бери {game}: {bet}, нахуй, и вперёд на кон 🎰\nЗайдёт — орать буду, как ёбаный в бою Наполеон!',
+        ],
+        extreme: ['Риска захотел, блять? {game}: {bet}, ва-банк, пиздец 🔥\nШанс мелкий, как хуй у комара, но вдруг залетит — и ты молодец!'],
+    },
 };
 
 // Готовый короткий ответ на «на что ставить» или null, если это не такой вопрос.
@@ -1002,7 +1063,7 @@ function betAnswer(text, place, rng = Math.random) {
     const e = currentPick(place, game, { ask: true, rng });
     const risky = BET_RISK_RE.test(t);
     const say = risky ? e.extreme : e.pick;
-    const persona = place === 'kent' ? 'kent' : (state.ludoman ? 'ludoman' : 'main');
+    const persona = place === 'kent' ? 'kent' : place === 'rhyme' ? 'rhyme' : (state.ludoman ? 'ludoman' : 'main');
     const kind = risky ? 'extreme' : (named ? 'named' : 'unnamed');
     const line = pickLine(BET_LINES[persona][kind], `bet-${persona}-${kind}`).replace('{game}', game).replace('{bet}', say);
     state.bets.push({ t: Date.now(), by: 'код', place, game, pick: say, outcome: null });
@@ -1178,12 +1239,16 @@ let lastProofAt = 0;
 
 async function casinoAnswer({ message, name, text, isAdmin, place = 'main' }) {
     const isKent = place === 'kent';
+    const isRhyme = place === 'rhyme';
+    const isMat = isMatPlace(place);
     const masked = maskInput(text);
     const balance = null;
     const balanceAsked = false;
-    const balanceLine = isKent
-        ? 'Баланс тут не обсуждается: ты его не видишь, суммы не называй. Если спросят про твои деньги, в образе ответь, что на деп не хватает, и попроси накинуть.'
-        : 'Про баланс тебя не спрашивали: о балансе не говори.';
+    const balanceLine = isRhyme
+        ? 'Баланс тут не обсуждается: ты его не видишь, суммы не называй. Если спросят про деньги, отшутись рифмой в образе.'
+        : isKent
+            ? 'Баланс тут не обсуждается: ты его не видишь, суммы не называй. Если спросят про твои деньги, в образе ответь, что на деп не хватает, и попроси накинуть.'
+            : 'Про баланс тебя не спрашивали: о балансе не говори.';
     const img = message.photo ? await downloadPhoto(message) : null;
     const base = buildCasinoContext({ name, text: masked, balanceLine, hasImage: !!img, isAdmin, place, picksBlock: betBlock(text, place) });
     const system = casinoSystemPrompt(state.ludoman, place);
@@ -1195,14 +1260,16 @@ async function casinoAnswer({ message, name, text, isAdmin, place = 'main' }) {
 
     let out = await ask();
     let clean = sanitizeCasinoReply(out.reply, balance, opts);
-    if (clean.hadBlocked || clean.hadLeak || echoesUser(clean.text, text) || (isKent && !hasMat(clean.text))) {
+    if (clean.hadBlocked || clean.hadLeak || echoesUser(clean.text, text) || (isMat && !hasMat(clean.text)) || (isRhyme && !looksRhymed(clean.text))) {
         // Запрещённое слово, служебное слово, повтор за собеседником (а в чате Кента ещё и ответ без мата): один раз просим переписать.
-        out = await ask(isKent
+        out = await ask(isRhyme
+            ? '\n\nВНИМАНИЕ: в прошлом ответе были запрещённые или служебные слова, повтор слов собеседника, не было мата либо ответ был не стихами. Перепиши целиком своими словами: два или четыре рифмованных строки, каждая с новой строки, много мата, смешная последняя строка, ничего не повторяя за собеседником и не упоминая никаких «попыток».'
+            : isKent
             ? '\n\nВНИМАНИЕ: в прошлом ответе были запрещённые или служебные слова, повтор слов собеседника либо не было мата. Перепиши ответ целиком своими словами, в образе агрессивной лудоманки, с матом, с просьбой накинуть на деп, ничего не повторяя за собеседником и не упоминая никаких «попыток».'
             : '\n\nВНИМАНИЕ: в прошлом ответе были запрещённые или служебные слова либо повтор слов собеседника. Перепиши ответ целиком своими словами: дружелюбно, с шуткой, ничего не повторяя за собеседником и не упоминая никаких «попыток».');
         clean = sanitizeCasinoReply(out.reply, balance, { ...opts, scrub: true });
         if (clean.hadLeak || echoesUser(clean.text, text)) {
-            const dk = isKent ? 'kent' : mode();
+            const dk = isRhyme ? 'rhyme' : isKent ? 'kent' : mode();
             return { text: pickLine(DEFLECT_LINES[dk], `deflect-${dk}`), balanceAsked: false };
         }
     }
@@ -1232,9 +1299,9 @@ function waitSeconds(e) {
     const m = String(e && e.message || '').match(/wait of (\d+) seconds/i);
     return m ? Number(m[1]) : 0;
 }
-// place: 'main' (чат казино) или 'kent' (чат Кента): у каждого чата своя очередь и своя пауза.
+// place: 'main' (чат казино), 'kent' (чат Кента) или 'rhyme' (чат рифм): у каждого чата своя очередь и своя пауза.
 function chatSend(fn, place = 'main') {
-    const key = place === 'kent' ? 'kent' : 'main';
+    const key = sendKey(place);
     const run = (chatGates.get(key) || Promise.resolve()).then(async () => {
         const wait = (lastChatSendAt.get(key) || 0) + CFG.chatGapMs - Date.now();
         if (wait > 0) await sleep(wait);
@@ -1255,8 +1322,8 @@ function chatSend(fn, place = 'main') {
     return run;
 }
 
-async function safeReply(message, text, place = null) { // place: 'main' | 'kent' | true (= main) | null (личка, без паузы)
-    const go = (fn) => (place ? chatSend(fn, place === 'kent' ? 'kent' : 'main') : fn());
+async function safeReply(message, text, place = null) { // place: 'main' | 'kent' | 'rhyme' | true (= main) | null (личка, без паузы)
+    const go = (fn) => (place ? chatSend(fn, sendKey(place)) : fn());
     try {
         await go(() => message.reply({ message: text }));
     } catch (e) {
@@ -1418,8 +1485,9 @@ async function routeMessage(message) {
     const chatKey = message.chatId != null ? String(message.chatId) : '';
     const inMain = ctx.casinoKeys.has(chatKey);
     const inKent = !inMain && ctx.kentKeys.has(chatKey);
-    const inCasino = inMain || inKent;             // «групповой чат с персоной»
-    const place = inKent ? 'kent' : inMain ? 'main' : null;
+    const inRhyme = !inMain && !inKent && ctx.rhymeKeys.has(chatKey);
+    const inCasino = inMain || inKent || inRhyme;  // «чат с персоной»
+    const place = inKent ? 'kent' : inRhyme ? 'rhyme' : inMain ? 'main' : null;
     if (!inCasino && !message.isPrivate) return; // чужие группы игнорируем
 
     const sender = await safeSender(message);
@@ -1448,7 +1516,7 @@ async function routeMessage(message) {
         }
 
         if (!text && !message.photo) return;
-        if (inCasino) {
+        if (inCasino && !(inRhyme && message.isPrivate)) { // в личке чата рифм отвечает на каждое сообщение, без реплая
             // Шиви отвечает только тем, кто ответил (reply) на её сообщение.
             const replied = message.replyTo ? await safeReplyTo(message) : null;
             if (!replied || !replied.out) return;
@@ -1467,12 +1535,18 @@ async function onMessage(event) {
 }
 
 // ---------- приветствия по расписанию (основной чат: GREETING_MIN, Кент: KENT_GREETING_MIN) ----------
+function placeInfo(place) {
+    if (place === 'kent') return { peer: ctx.kentPeer, st: state.kent, pool: KENT_GREETINGS, every: CFG.kentGreetingMs, first: 60000, label: 'Кента' };
+    if (place === 'rhyme') {
+        if (!state.rhyme) state.rhyme = defaultState().rhyme;
+        return { peer: ctx.rhymePeer, st: state.rhyme, pool: RHYME_GREETINGS, every: CFG.rhymeGreetingMs, first: 90000, label: 'рифм' };
+    }
+    return { peer: ctx.casinoPeer, st: state, pool: GREETINGS, every: CFG.greetingMs, first: 30000, label: 'казино' }; // чаты не здороваются одновременно
+}
+
 async function sendGreeting(place = 'main') {
-    const kent = place === 'kent';
-    const peer = kent ? ctx.kentPeer : ctx.casinoPeer;
-    if (!peer) { console.error(`greeting: чат ${kent ? 'Кента' : 'казино'} не найден`); return false; }
-    const st = kent ? state.kent : state; // у чата Кента свой круг приветствий
-    const pool = kent ? KENT_GREETINGS : GREETINGS;
+    const { peer, st, pool, label } = placeInfo(place);
+    if (!peer) { console.error(`greeting: чат ${label} не найден`); return false; }
     const idx = nextGreetingIndex(st, pool.length);
     const text = sanitizeCasinoReply(pool[idx], null, { scrub: true, allowB: true }).text; // в приветствии «б» как подсказка людям допустимо
     try {
@@ -1487,10 +1561,8 @@ async function sendGreeting(place = 'main') {
 }
 
 function scheduleGreeting(place = 'main', delayOverride = null) {
-    const st = place === 'kent' ? state.kent : state;
+    const { st, every, first } = placeInfo(place);
     const now = Date.now();
-    const first = place === 'kent' ? 60000 : 30000; // чаты не здороваются одновременно
-    const every = place === 'kent' ? CFG.kentGreetingMs : CFG.greetingMs;
     const due = st.lastGreetingAt ? st.lastGreetingAt + every : now + first;
     const delay = delayOverride != null ? delayOverride : Math.max(5000, due - now);
     return setTimeout(async () => {
@@ -1551,6 +1623,14 @@ async function main() {
         if (!ctx.kentPeer) console.error(`⚠️ Чат Кента ${CFG.kentChatId} не найден среди диалогов аккаунта: зайди в него с аккаунта и перезапусти. Ответы в нём работать не будут.`);
     }
 
+    if (CFG.rhymeChatId) {
+        const rraw = CFG.rhymeChatId.replace(/^-100/, '').replace(/^-/, '');
+        // 5932889676 похоже на id человека (личка), но работает и как группа: проверяем все варианты записи
+        ctx.rhymeKeys = new Set(/^\d+$/.test(rraw) ? [rraw, `-100${rraw}`, `-${rraw}`, CFG.rhymeChatId, `-${CFG.rhymeChatId}`] : [CFG.rhymeChatId]);
+        ctx.rhymePeer = await resolvePeer(client, CFG.rhymeChatId) || await resolvePeer(client, `-${CFG.rhymeChatId}`);
+        if (!ctx.rhymePeer) console.error(`⚠️ Чат рифм ${CFG.rhymeChatId} не найден среди диалогов аккаунта: напиши в него с аккаунта (или зайди в группу) и перезапусти. Ответы в нём работать не будут.`);
+    }
+
     // Бот казино нужен только чтобы узнавать его ответ на наше «б» в чате (id или @username).
     if (/^\d+$/.test(CFG.balanceBot)) ctx.balanceBotId = CFG.balanceBot;
     else { try { ctx.balanceBotId = String((await client.getEntity(CFG.balanceBot.replace(/^@/, ''))).id); } catch { /* ниже */ } }
@@ -1560,9 +1640,10 @@ async function main() {
     client.addEventHandler(onMessage, new NewMessage({}));
     scheduleGreeting('main');
     if (ctx.kentPeer) scheduleGreeting('kent');
+    if (ctx.rhymePeer && ctx.rhymePeer.className !== 'InputPeerUser' && CFG.rhymeGreetingMs > 0) scheduleGreeting('rhyme'); // в личке приветствий не шлём
     startBalanceLoop();
     startKeepAlive(client);
-    console.log(`✅ Шиви запущена от аккаунта ${ctx.meId}. Чат: ${CFG.casinoChatId}, чат Кента: ${ctx.kentPeer ? CFG.kentChatId : 'нет'}, режим: ${mode()}, лимит: ${CFG.dailyLimit}/день, владельцы: ${[...CFG.owners].join(',')}.`);
+    console.log(`✅ Шиви запущена от аккаунта ${ctx.meId}. Чат: ${CFG.casinoChatId}, чат Кента: ${ctx.kentPeer ? CFG.kentChatId : 'нет'}, чат рифм: ${ctx.rhymePeer ? CFG.rhymeChatId : 'нет'}, режим: ${mode()}, лимит: ${CFG.dailyLimit}/день, владельцы: ${[...CFG.owners].join(',')}.`);
 
     const bye = async () => {
         clearTimeout(saveTimer); writeStateNow(); clearTimeout(cloudTimer);
@@ -1632,13 +1713,13 @@ module.exports = {
     __test: {
         CFG, ctx, onMessage, startBalanceLoop, betAnswer, choosePick, currentPick, PICK_GAMES, BET_LINES, cloudSave, cloudLoad, resetCloud: () => { cloudIds = []; cloudLast = []; }, parseTeach, routeMessage, sendGreeting, trySweep, fetchBalance, parseModeToggle,
         getState: () => state, setState: (s) => { state = s; }, defaultState,
-        chatBuffer, kentBuffer, dmHistory, sleepLog, resetGates: () => { chatGates.clear(); lastChatSendAt.clear(); }, chatSend, connectionAlive, resetProof: () => { lastBalanceShownAt = 0; lastProofAt = 0; },
+        chatBuffer, kentBuffer, rhymeBuffer, dmHistory, sleepLog, resetGates: () => { chatGates.clear(); lastChatSendAt.clear(); }, chatSend, connectionAlive, resetProof: () => { lastBalanceShownAt = 0; lastProofAt = 0; },
         F: {
             intToWords, replaceDigitsWithWords, toAsciiDigits, normalizeSegment, hasBlocked, hasLeak, hasCommandLine, scrubBlocked, maskInput,
             filterSegment, sanitizeCasinoReply, echoesUser, BALANCE_MARK, GREETINGS, nextGreetingIndex, parseBalance,
-            BALANCE_LINES, DEFLECT_LINES, TEACH_OK_LINES, PROOF_LINES, PROOF_AGAIN_LINES, KENT_GREETINGS, hasMat,
+            BALANCE_LINES, DEFLECT_LINES, TEACH_OK_LINES, PROOF_LINES, PROOF_AGAIN_LINES, KENT_GREETINGS, RHYME_GREETINGS, looksRhymed, hasMat,
         },
-        prompts: { SHEWE_PROMPT, LUDOMAN_PROMPT, KENT_PROMPT, GAMES_KNOWLEDGE, casinoSystemPrompt },
+        prompts: { SHEWE_PROMPT, LUDOMAN_PROMPT, KENT_PROMPT, RHYME_PROMPT, GAMES_KNOWLEDGE, casinoSystemPrompt },
         texts: { OVERLOAD_TEXT, EMPTY_TEXT, LIMIT_TEXT, LUDOMAN_ON_TEXT, SHEWE_BACK_TEXT, SHEWE_ALREADY_TEXT, BALANCE_COMMAND },
         drain: () => queue,
     },
