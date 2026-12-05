@@ -1,15 +1,16 @@
 {
   "name": "shewe",
-  "version": "2.0.0",
-  "description": "Шиви (Shewe) — userbot-помощница на строке сессии (gramjs + Gemini). Всё в одном файле shewe.js",
+  "version": "1.0.0",
+  "private": true,
   "main": "shewe.js",
   "scripts": {
     "start": "node shewe.js",
-    "session": "node shewe.js --session",
-    "test": "node test.js"
+    "session": "node shewe.js --session"
   },
-  "engines": { "node": ">=18" },
+  "engines": {
+    "node": ">=18"
+  },
   "dependencies": {
-    "telegram": "^2.26.0"
+    "telegram": "^2.26.8"
   }
 }
