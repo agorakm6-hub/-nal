@@ -1770,6 +1770,26 @@ const LAB = {
 const LAB_GAMES = [['дартс', '🎯', 6], ['кубики', '🎲', 6], ['слоты', '🎰', 64], ['футбол', '⚽', 5], ['баскетбол', '🏀', 5]];
 const LAB_SYSTEM = 'Ты разбираешь статистику бросков эмодзи Telegram. Значения генерирует сервер Telegram. Все числа и выводы уже посчитал код: ничего не пересчитывай и не выдумывай. Не называй значение «горячим» или предсказуемым, если у строки нет пометки ОТКЛОНЕНИЕ. Значения называй номерами, не угадывай, какому исходу они соответствуют. Ответь по-русски, не длиннее пяти предложений.';
 
+// Названия значений задаёт владелец, посмотрев на стикеры (через запятую, по порядку номеров).
+const LAB_ENV = { 'дартс': 'LAB_NAMES_DARTS', 'кубики': 'LAB_NAMES_DICE', 'футбол': 'LAB_NAMES_FOOTBALL', 'баскетбол': 'LAB_NAMES_BASKET' };
+function labName(game, value) {
+    const names = LAB_ENV[game] ? env(LAB_ENV[game]).split(',').map((x) => x.trim()) : [];
+    return names[value - 1] ? `${value} (${names[value - 1]})` : String(value);
+}
+// Что выпадало следующим после каждого значения: самое частое и его вердикт.
+function labNext(game, st) {
+    return (st.next || []).map((row, i) => {
+        const total = row.reduce((a, b) => a + b, 0);
+        if (!total) return null;
+        const max = Math.max(...row);
+        const top = row.map((c, v) => (c === max ? v + 1 : 0)).filter(Boolean);
+        const p = 1 / row.length;
+        const z = (max - total * p) / Math.sqrt(total * p * (1 - p));
+        const verdict = total * p < 10 ? 'мало данных' : Math.abs(z) > 3.5 ? 'ОТКЛОНЕНИЕ' : 'как случайность';
+        return { after: i + 1, top, hits: max, total, verdict, text: `после ${labName(game, i + 1)} чаще всего ${top.map((v) => labName(game, v)).join(' и ')}: ${max} из ${total} (${((max / total) * 100).toFixed(0)}%, ожидание ${(p * 100).toFixed(0)}%), ${verdict}` };
+    }).filter(Boolean);
+}
+
 function labStore(game, faces) {
     if (!state.lab) state.lab = { chatId: null, games: {} };
     if (!state.lab.games[game]) state.lab.games[game] = { n: 0, counts: new Array(faces).fill(0), pairs: 0, rep: 0, after: new Array(faces <= 6 ? faces : 0).fill(0).map(() => [0, 0]), report: '', at: 0 };
@@ -1782,9 +1802,11 @@ function labAdd(st, value, prev) {
     if (prev == null) return;
     st.pairs += 1;
     if (prev === value) st.rep += 1;
-    if (st.after.length) { st.after[prev - 1][1] += 1; if (prev === value) st.after[prev - 1][0] += 1; }
+    if (st.after.length) {
+        if (!st.next) st.next = st.after.map(() => new Array(st.after.length).fill(0));
+        st.next[prev - 1][value - 1] += 1; st.after[prev - 1][1] += 1; if (prev === value) st.after[prev - 1][0] += 1; }
 }
-function labRows(st) {
+function labRows(st, game) {
     const faces = st.counts.length;
     const rows = [];
     const add = (label, hits, total, p) => {
@@ -1795,31 +1817,31 @@ function labRows(st) {
     };
     add('повтор прошлого значения', st.rep, st.pairs, 1 / faces);
     if (faces <= 6) {
-        st.counts.forEach((c, i) => add(`выпало ${i + 1}`, c, st.n, 1 / faces));
-        st.after.forEach(([h, t], i) => add(`после ${i + 1} снова ${i + 1}`, h, t, 1 / faces));
-    } else st.counts.forEach((c, i) => { if (c / Math.max(st.n, 1) > 2 / faces) add(`выпало ${i + 1}`, c, st.n, 1 / faces); });
+        st.counts.forEach((c, i) => add(`выпало ${labName(game, i + 1)}`, c, st.n, 1 / faces));
+        st.after.forEach(([h, t], i) => add(`после ${labName(game, i + 1)} снова ${labName(game, i + 1)}`, h, t, 1 / faces));
+    } else st.counts.forEach((c, i) => { if (c / Math.max(st.n, 1) > 2 / faces) add(`выпало ${labName(game, i + 1)}`, c, st.n, 1 / faces); });
     return rows;
 }
 function labTable(game, st) {
-    return `${game}, всего бросков ${st.n}:\n${labRows(st).map((r) => `- ${r.label}: ${r.hits} из ${r.total} (ожидание ${(r.p * 100).toFixed(1)}%), z=${r.z.toFixed(2)}, ${r.verdict}`).join('\n')}`;
+    const next = labNext(game, st).map((r) => `- ${r.text}`).join('\n');
+    return `${game}, всего бросков ${st.n}:\n${labRows(st, game).map((r) => `- ${r.label}: ${r.hits} из ${r.total} (ожидание ${(r.p * 100).toFixed(1)}%), z=${r.z.toFixed(2)}, ${r.verdict}`).join('\n')}${next ? `\n\nЧТО ВЫПАДАЛО СЛЕДУЮЩИМ:\n${next}` : ''}`;
 }
 function labBlock() {
     if (!state.lab) return '';
     const lines = Object.entries(state.lab.games).filter(([, st]) => st.n).map(([game, st]) => {
-        const odd = labRows(st).filter((r) => r.verdict === 'ОТКЛОНЕНИЕ').map((r) => r.label);
-        return `- ${game} (${st.n} бросков): ${odd.length ? `отклонения: ${odd.join('; ')}` : 'отклонений нет'}${st.report ? `. Отчёт: ${st.report}` : ''}`;
+        const odd = [...labRows(st, game).filter((r) => r.verdict === 'ОТКЛОНЕНИЕ').map((r) => r.label), ...labNext(game, st).filter((r) => r.verdict === 'ОТКЛОНЕНИЕ').map((r) => r.text)];
+        const next = labNext(game, st).map((r) => r.text).join('; ');
+        return `- ${game} (${st.n} бросков): ${odd.length ? `отклонения: ${odd.join('; ')}` : 'отклонений нет'}${next ? `. Следующие: ${next}` : ''}${st.report ? `. Отчёт: ${st.report}` : ''}`;
     });
     return lines.length ? `ТВОЯ СТАТИСТИКА БРОСКОВ (если отклонений нет, не обещай угадать исход):\n${lines.join('\n')}` : '';
 }
 
 async function labChat() {
     if (!state.lab) state.lab = { chatId: null, games: {} };
-    const find = async () => (await ctx.client.getDialogs({})).find((d) => d.entity && (state.lab.chatId ? String(d.entity.id) === state.lab.chatId : d.title === LAB.title && d.entity.creator));
-    let d = await find();
-    if (!d) {
-        state.lab.chatId = null;
-        d = await find();
-    }
+    // сначала запомненный чат, потом свой чат с этим названием (в том числе в архиве); удалённые и покинутые не берём
+    const alive = (await ctx.client.getDialogs({})).filter((x) => x.entity && !x.entity.left && !x.entity.deactivated);
+    const d = alive.find((x) => String(x.entity.id) === state.lab.chatId)
+        || alive.find((x) => String(x.title || '').trim() === LAB.title.trim() && x.entity.creator);
     if (!d) {
         const r = await ctx.client.invoke(new Api.channels.CreateChannel({ title: LAB.title, about: 'броски и отчёты', megagroup: true }));
         const chat = r.chats[0];
@@ -1848,7 +1870,7 @@ async function labThrow(peer, emoticon) {
     const r = await labCall(() => ctx.client.invoke(new Api.messages.SendMedia({ peer, media: new Api.InputMediaDice({ emoticon }), message: '' })));
     const u = (r.updates || []).find((x) => x.message && x.message.media && x.message.media.className === 'MessageMediaDice');
     if (!u) throw new Error('в ответе Telegram нет значения броска');
-    return u.message.media.value;
+    return { value: u.message.media.value, id: u.message.id };
 }
 
 let labBusy = false;
@@ -1862,7 +1884,15 @@ async function labCycle() {
                 const st = labStore(game, faces);
                 let prev = null;
                 for (let i = 0; i < LAB.throws; i++) {
-                    const value = await labThrow(peer, emoticon);
+                    const { value, id } = await labThrow(peer, emoticon);
+                    // подпись под первым стикером каждого значения: по ней владелец узнаёт, какой номер что означает
+                    if (faces <= 6) {
+                        if (!st.shown) st.shown = [];
+                        if (!st.shown.includes(value)) {
+                            await labCall(() => ctx.client.sendMessage(peer, { message: `${game}: это значение ${value}`, replyTo: id }));
+                            st.shown.push(value);
+                        }
+                    }
                     labAdd(st, value, prev);
                     prev = value;
                     if (i % 20 === 19) saveState();
@@ -2031,7 +2061,7 @@ async function genSession() {
 module.exports = {
     main,
     __test: {
-        labCycle, labBlock, labRows, labStore, labAdd, LAB,
+        labChat, labCycle, labBlock, labRows, labNext, labTable, labStore, labAdd, LAB,
         betMath, bestOptions, payoutOf, tacticFor, seriesOf, saidOutcome, recordOutcome,
         CFG, ctx, onMessage, startBalanceLoop, betAnswer, betBlock, gameOf, detectGame, choosePick, currentPick, PICK_GAMES, BET_LINES, cloudSave, cloudLoad, resetCloud: () => { cloudIds = []; cloudLast = []; }, parseTeach, routeMessage, sendGreeting, trySweep, fetchBalance, parseModeToggle,
         getState: () => state, setState: (s) => { state = s; }, defaultState,
