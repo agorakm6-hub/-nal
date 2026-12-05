@@ -1715,8 +1715,10 @@ let lastEventAt = 0;
 async function onMessage(event) {
     lastEventAt = Date.now();
     const m = event.message;
-    if (ctx.labId && m && m.chatId != null && String(m.chatId).replace(/^-100/, '') === ctx.labId) return; // свой чат бросков не обрабатываем
-    try { await routeMessage(m); }
+    try {
+        if (ctx.labId && m && m.chatId != null && String(m.chatId).replace(/^-100/, '') === ctx.labId) { await labCommand(m); return; } // в чате бросков только команды
+        await routeMessage(m);
+    }
     catch (e) { console.error('onMessage error:', e && e.message || e); }
 }
 
@@ -1772,10 +1774,52 @@ const LAB_SYSTEM = 'Ты разбираешь статистику броско�
 
 // Названия значений задаёт владелец, посмотрев на стикеры (через запятую, по порядку номеров).
 const LAB_ENV = { 'дартс': 'LAB_NAMES_DARTS', 'кубики': 'LAB_NAMES_DICE', 'футбол': 'LAB_NAMES_FOOTBALL', 'баскетбол': 'LAB_NAMES_BASKET' };
-function labName(game, value) {
-    const names = LAB_ENV[game] ? env(LAB_ENV[game]).split(',').map((x) => x.trim()) : [];
-    return names[value - 1] ? `${value} (${names[value - 1]})` : String(value);
+// Дартс известен заранее: 1 отскок, 2 и 4 красные кольца, 3 и 5 белые, 6 центр (разбор стикеров К. Шнабля).
+const LAB_DEFAULTS = { 'дартс': 'отскок,красный,белый,красный,белый,центр' };
+// Приоритет названия: команда в чате лаборатории, потом переменная окружения, потом значение по умолчанию.
+function labNames(game) {
+    const base = LAB_ENV[game] ? env(LAB_ENV[game], LAB_DEFAULTS[game]).split(',').map((x) => x.trim()) : [];
+    const own = (state.lab && state.lab.names && state.lab.names[game]) || {};
+    const faces = (LAB_GAMES.find((g) => g[0] === game) || [])[2] || 0;
+    return Array.from({ length: faces <= 6 ? faces : 0 }, (_, i) => own[i + 1] || base[i] || '');
 }
+function labName(game, value) {
+    if (game === 'слоты') return `${value} (${slotReels(value).join(', ')})`;
+    const name = labNames(game)[value - 1];
+    return name ? `${value} (${name})` : String(value);
+}
+function labNamesText() {
+    const rows = Object.keys(LAB_ENV).map((game) => `${game}: ${labNames(game).map((n, i) => `${i + 1} = ${n || (game === 'кубики' ? `${i + 1} очк.` : 'неизвестно')}`).join(', ')}`);
+    return `НАЗВАНИЯ ЗНАЧЕНИЙ\n${rows.join('\n')}\n\nЗадать: имя футбол 3 гол в центр\nСбросить: имя футбол 3 -\nНакопленная статистика: отчёт`;
+}
+// Команды владельца в чате лаборатории. Возвращает true, если сообщение было командой.
+async function labCommand(message) {
+    const text = String(message.message || '').trim();
+    const mine = message.out || CFG.owners.has(String(message.senderId));
+    if (!mine) return false;
+    const peer = () => message.getInputChat();
+    if (/^имена$/i.test(text)) { await labPost(await peer(), labNamesText()); return true; }
+    if (/^отч[её]т$/i.test(text)) {
+        const done = Object.entries((state.lab && state.lab.games) || {}).filter(([, st]) => st.n);
+        if (!done.length) await labPost(await peer(), 'бросков пока нет');
+        for (const [game, st] of done) { await labPost(await peer(), labTable(game, st)); await sleep(LAB.gapMs); }
+        return true;
+    }
+    const m = text.match(/^имя\s+(\p{L}+)\s+(\d)\s+(.+)$/iu);
+    if (!m) return false;
+    const game = Object.keys(LAB_ENV).find((g) => g === m[1].toLowerCase());
+    const value = Number(m[2]);
+    if (!game || value < 1 || value > labNames(game).length) { await labPost(await peer(), 'не понял: игры дартс, кубики, футбол, баскетбол; номер от одного до числа граней'); return true; }
+    if (!state.lab) state.lab = { chatId: null, games: {} };
+    if (!state.lab.names) state.lab.names = {};
+    if (!state.lab.names[game]) state.lab.names[game] = {};
+    const name = m[3].replace(/[,\n]/g, ' ').trim().slice(0, 30);
+    if (name === '-') delete state.lab.names[game][value]; else state.lab.names[game][value] = name;
+    saveState();
+    await labPost(await peer(), `записала: ${game}, ${labName(game, value)}`);
+    return true;
+}
+
 // Что выпадало следующим после каждого значения: самое частое и его вердикт.
 function labNext(game, st) {
     return (st.next || []).map((row, i) => {
@@ -1790,6 +1834,89 @@ function labNext(game, st) {
     }).filter(Boolean);
 }
 
+// Кубик: значение равно числу очков, поэтому чёт/нечёт и меньше/больше считаются из той же статистики.
+const DICE_PAIRS = [[['чёт', [2, 4, 6]], ['нечёт', [1, 3, 5]]], [['меньше', [1, 2, 3]], ['больше', [4, 5, 6]]]];
+function labVerdict(hits, total, p) {
+    const z = total ? (hits - total * p) / Math.sqrt(total * p * (1 - p)) : 0;
+    return { z, verdict: total * p < 10 ? 'мало данных' : Math.abs(z) > 3.5 ? 'ОТКЛОНЕНИЕ' : 'как случайность' };
+}
+function labDice(st) {
+    const sum = (arr, faces) => faces.reduce((a, f) => a + arr[f - 1], 0);
+    const lines = [];
+    const odd = [];
+    const add = (head, sides, counts) => {
+        const total = counts[0] + counts[1];
+        if (!total) return;
+        const max = Math.max(...counts);
+        const lead = counts[0] === counts[1] ? 'поровну' : `чаще ${sides[counts.indexOf(max)][0]}`;
+        const { verdict } = labVerdict(max, total, 0.5);
+        const line = `${head}${sides[0][0]} ${counts[0]} (${((counts[0] / total) * 100).toFixed(0)}%), ${sides[1][0]} ${counts[1]} (${((counts[1] / total) * 100).toFixed(0)}%): ${lead}, ${verdict}`;
+        lines.push(line);
+        if (verdict === 'ОТКЛОНЕНИЕ') odd.push(line);
+    };
+    for (const sides of DICE_PAIRS) {
+        add('всего: ', sides, sides.map(([, f]) => sum(st.counts, f)));
+        if (st.next) for (const [name, from] of sides) add(`после «${name}»: `, sides, sides.map(([, to]) => from.reduce((a, f) => a + sum(st.next[f - 1], to), 0)));
+    }
+    return { lines, odd };
+}
+
+// ---------- исходы по играм (для футбола, баскетбола, дартса и слотов) ----------
+// Значения мячей и дартса по документации python-telegram-bot и разбору бросков (Telegram их сам не описывает):
+// баскетбол: 4 и 5 попадание; футбол: 3, 4, 5 гол (python-telegram-bot пишет 4 и 5; взято то, что сходится с «любой гол» ×1.66);
+// дартс: названия ниже в LAB_DEFAULTS, свои задаются в LAB_NAMES_DARTS.
+// Слоты: value-1 это три разряда по основанию четыре, по одному на барабан.
+const SLOT_SYMBOLS = ['бар', 'виноград', 'лимон', 'семёрка'];
+const slotReels = (value) => [0, 2, 4].map((shift) => SLOT_SYMBOLS[((value - 1) >> shift) & 3]);
+function labGroups(game) {
+    const faces = (name, list, n) => ({ name, p: list.length / n, has: (v) => list.includes(v) });
+    const out = [];
+    if (game === 'футбол') out.push(faces('гол', [3, 4, 5], 5), faces('без гола', [1, 2], 5));
+    if (game === 'баскетбол') out.push(faces('попадание', [4, 5], 5), faces('промах', [1, 2, 3], 5));
+    if (game === 'дартс' || game === 'футбол' || game === 'баскетбол') {
+        const names = labNames(game);
+        for (const name of new Set(names.filter(Boolean))) {
+            if (out.some((g) => g.name === name)) continue;
+            out.push(faces(name, names.map((x, i) => (x === name ? i + 1 : 0)).filter(Boolean), names.length));
+        }
+        return out;
+    }
+    if (game === 'слоты') {
+        const make = (name, test) => {
+            let hit = 0;
+            for (let v = 1; v <= 64; v++) if (test(slotReels(v))) hit++;
+            return { name, p: hit / 64, has: (v) => test(slotReels(v)) };
+        };
+        const out = [];
+        for (const sym of SLOT_SYMBOLS) for (const k of [1, 2, 3]) out.push(make(`${sym}, ровно ${k}`, (r) => r.filter((x) => x === sym).length === k));
+        out.push(make('все символы разные', (r) => new Set(r).size === 3));
+        return out;
+    }
+    return [];
+}
+function labOutcomes(game, st) {
+    const lines = [];
+    const odd = [];
+    const part = (hits, total, p) => `${hits} из ${total} (${((hits / total) * 100).toFixed(1)}%, ожидание ${(p * 100).toFixed(1)}%), ${labVerdict(hits, total, p).verdict}`;
+    const push = (line) => { lines.push(line); if (line.endsWith('ОТКЛОНЕНИЕ')) odd.push(line); };
+    for (const g of labGroups(game)) {
+        if (!st.n) break;
+        const inside = st.counts.map((_, i) => i + 1).filter(g.has);
+        push(`всего «${g.name}»: ${part(inside.reduce((a, v) => a + st.counts[v - 1], 0), st.n, g.p)}`);
+        let hit = 0;
+        let total = 0;
+        if (st.next && st.next.length) {
+            for (const a of inside) { total += st.next[a - 1].reduce((x, y) => x + y, 0); hit += inside.reduce((x, b) => x + st.next[a - 1][b - 1], 0); }
+        } else if (st.follow && st.follow[g.name]) [hit, total] = st.follow[g.name];
+        if (total) push(`после «${g.name}» снова «${g.name}»: ${part(hit, total, g.p)}`);
+    }
+    return { lines, odd };
+}
+function labExtra(game, st) {
+    if (game === 'кубики') return st.n ? { title: 'ЧЁТ/НЕЧЁТ И МЕНЬШЕ/БОЛЬШЕ', ...labDice(st) } : { title: '', lines: [], odd: [] };
+    return { title: 'ИСХОДЫ', ...labOutcomes(game, st) };
+}
+
 function labStore(game, faces) {
     if (!state.lab) state.lab = { chatId: null, games: {} };
     if (!state.lab.games[game]) state.lab.games[game] = { n: 0, counts: new Array(faces).fill(0), pairs: 0, rep: 0, after: new Array(faces <= 6 ? faces : 0).fill(0).map(() => [0, 0]), report: '', at: 0 };
@@ -1802,6 +1929,15 @@ function labAdd(st, value, prev) {
     if (prev == null) return;
     st.pairs += 1;
     if (prev === value) st.rep += 1;
+    if (st.counts.length === 64) {
+        if (!st.follow) st.follow = {};
+        for (const g of labGroups('слоты')) {
+            if (!g.has(prev)) continue;
+            const f = st.follow[g.name] || (st.follow[g.name] = [0, 0]);
+            f[1] += 1;
+            if (g.has(value)) f[0] += 1;
+        }
+    }
     if (st.after.length) {
         if (!st.next) st.next = st.after.map(() => new Array(st.after.length).fill(0));
         st.next[prev - 1][value - 1] += 1; st.after[prev - 1][1] += 1; if (prev === value) st.after[prev - 1][0] += 1; }
@@ -1824,13 +1960,16 @@ function labRows(st, game) {
 }
 function labTable(game, st) {
     const next = labNext(game, st).map((r) => `- ${r.text}`).join('\n');
-    return `${game}, всего бросков ${st.n}:\n${labRows(st, game).map((r) => `- ${r.label}: ${r.hits} из ${r.total} (ожидание ${(r.p * 100).toFixed(1)}%), z=${r.z.toFixed(2)}, ${r.verdict}`).join('\n')}${next ? `\n\nЧТО ВЫПАДАЛО СЛЕДУЮЩИМ:\n${next}` : ''}`;
+    const extra = labExtra(game, st);
+    return `${game}, всего бросков ${st.n}:\n${labRows(st, game).map((r) => `- ${r.label}: ${r.hits} из ${r.total} (ожидание ${(r.p * 100).toFixed(1)}%), z=${r.z.toFixed(2)}, ${r.verdict}`).join('\n')}${next ? `\n\nЧТО ВЫПАДАЛО СЛЕДУЮЩИМ:\n${next}` : ''}${extra.lines.length ? `\n\n${extra.title}:\n${extra.lines.map((l) => `- ${l}`).join('\n')}` : ''}`;
 }
 function labBlock() {
     if (!state.lab) return '';
     const lines = Object.entries(state.lab.games).filter(([, st]) => st.n).map(([game, st]) => {
         const odd = [...labRows(st, game).filter((r) => r.verdict === 'ОТКЛОНЕНИЕ').map((r) => r.label), ...labNext(game, st).filter((r) => r.verdict === 'ОТКЛОНЕНИЕ').map((r) => r.text)];
-        const next = labNext(game, st).map((r) => r.text).join('; ');
+        const extra = labExtra(game, st);
+        odd.push(...extra.odd);
+        const next = [...labNext(game, st).map((r) => r.text), ...extra.lines].join('; ');
         return `- ${game} (${st.n} бросков): ${odd.length ? `отклонения: ${odd.join('; ')}` : 'отклонений нет'}${next ? `. Следующие: ${next}` : ''}${st.report ? `. Отчёт: ${st.report}` : ''}`;
     });
     return lines.length ? `ТВОЯ СТАТИСТИКА БРОСКОВ (если отклонений нет, не обещай угадать исход):\n${lines.join('\n')}` : '';
@@ -1873,12 +2012,32 @@ async function labThrow(peer, emoticon) {
     return { value: u.message.media.value, id: u.message.id };
 }
 
+async function labPost(peer, text) {
+    let part = '';
+    const send = () => labCall(() => ctx.client.sendMessage(peer, { message: part }));
+    for (const line of text.split('\n')) {
+        if (part && part.length + line.length + 1 > 4000) { await send(); part = ''; }
+        part = part ? `${part}\n${line}` : line.slice(0, 4000);
+    }
+    if (part) await send();
+}
+
 let labBusy = false;
+let labShownOld = false;
 async function labCycle() {
     if (labBusy) return false;
     labBusy = true;
     try {
         const peer = await labChat();
+        if (!labShownOld) { // после запуска сразу показываем накопленное, чтобы не ждать конца круга
+            labShownOld = true;
+            for (const [game] of LAB_GAMES) {
+                const st = state.lab.games[game];
+                if (!st || !st.n) continue;
+                try { await labPost(peer, `НАКОПЛЕНО РАНЕЕ\n${labTable(game, st)}`); await sleep(LAB.gapMs); }
+                catch (e) { console.error(`лаборатория (${game}, накопленное):`, e && e.message || e); }
+            }
+        }
         for (const [game, emoticon, faces] of LAB_GAMES) {
             try {
                 const st = labStore(game, faces);
@@ -1893,6 +2052,10 @@ async function labCycle() {
                             st.shown.push(value);
                         }
                     }
+                    if (faces === 64 && (st.captions || 0) < 5) {
+                        await labCall(() => ctx.client.sendMessage(peer, { message: `слоты: по расшифровке здесь ${slotReels(value).join(', ')}`, replyTo: id }));
+                        st.captions = (st.captions || 0) + 1;
+                    }
                     labAdd(st, value, prev);
                     prev = value;
                     if (i % 20 === 19) saveState();
@@ -1903,11 +2066,12 @@ async function labCycle() {
                 catch (e) { console.error('лаборатория: ИИ не ответил:', e && e.message || e); st.report = ''; }
                 st.at = Date.now();
                 saveState();
-                await labCall(() => ctx.client.sendMessage(peer, { message: `${table}\n\n${st.report || 'ИИ не ответил, только цифры.'}`.slice(0, 4000) }));
+                await labPost(peer, `${table}\n\n${st.report || 'ИИ не ответил, только цифры.'}`);
             } catch (e) {
                 console.error(`лаборатория (${game}):`, e && e.message || e);
             }
         }
+        await labPost(peer, labNamesText()).catch((e) => console.error('лаборатория (названия):', e && e.message || e));
         return true;
     } finally {
         labBusy = false;
@@ -2061,7 +2225,7 @@ async function genSession() {
 module.exports = {
     main,
     __test: {
-        labChat, labCycle, labBlock, labRows, labNext, labTable, labStore, labAdd, LAB,
+        labChat, labCycle, labBlock, labRows, labCommand, labNamesText, labName, labNext, labDice, labOutcomes, labGroups, slotReels, labTable, labStore, labAdd, LAB,
         betMath, bestOptions, payoutOf, tacticFor, seriesOf, saidOutcome, recordOutcome,
         CFG, ctx, onMessage, startBalanceLoop, betAnswer, betBlock, gameOf, detectGame, choosePick, currentPick, PICK_GAMES, BET_LINES, cloudSave, cloudLoad, resetCloud: () => { cloudIds = []; cloudLast = []; }, parseTeach, routeMessage, sendGreeting, trySweep, fetchBalance, parseModeToggle,
         getState: () => state, setState: (s) => { state = s; }, defaultState,
